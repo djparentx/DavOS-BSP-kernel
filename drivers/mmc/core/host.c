@@ -13,6 +13,7 @@
 #include <linux/err.h>
 #include <linux/idr.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_gpio.h>
 #include <linux/pagemap.h>
 #include <linux/pm_wakeup.h>
@@ -445,6 +446,23 @@ static int mmc_first_nonreserved_index(void)
 	return max + 1;
 }
 
+/*
+ * RK3326 mmc controllers get fixed host indexes when the DT defines no
+ * "mmc" aliases, so the SD card is always mmcblk0 regardless of probe order:
+ * ff370000 -> 0, ff380000 -> 1, ff390000 -> 2.
+ */
+static int mmc_fixed_index(struct device *dev)
+{
+	struct resource res;
+
+	if (!dev || !dev->of_node || of_address_to_resource(dev->of_node, 0, &res))
+		return -1;
+	if (res.start < 0xff370000 || res.start > 0xff390000 || (res.start & 0xffff))
+		return -1;
+
+	return (res.start - 0xff370000) >> 16;
+}
+
 /**
  *	mmc_alloc_host - initialise the per-host structure.
  *	@extra: sizeof private data structure
@@ -472,7 +490,13 @@ struct mmc_host *mmc_alloc_host(int extra, struct device *dev)
 		min_idx = mmc_first_nonreserved_index();
 		max_idx = 0;
 
-		index = ida_simple_get(&mmc_host_ida, min_idx, max_idx, GFP_KERNEL);
+		index = -1;
+		if (min_idx == 0)
+			index = mmc_fixed_index(dev);
+		if (index >= 0)
+			index = ida_simple_get(&mmc_host_ida, index, index + 1, GFP_KERNEL);
+		if (index < 0)
+			index = ida_simple_get(&mmc_host_ida, min_idx, max_idx, GFP_KERNEL);
 		if (index < 0) {
 			kfree(host);
 			return NULL;
