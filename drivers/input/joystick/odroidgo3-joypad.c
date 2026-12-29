@@ -934,15 +934,14 @@ static void joypad_adc_check(struct input_polled_dev *poll_dev)
 		adc->value = adc->value > adc->max ? adc->max : adc->value;
 		adc->value = adc->value < adc->min ? adc->min : adc->value;
 
-		/* fuzz would leave a released stick slightly off zero */
+		/* fuzz would stop a stick just short of zero and full output */
 		fuzz = input_abs_get_fuzz(poll_dev->input, adc->report_type);
-		if (!adc->value)
+		if (!adc->value || adc->value == adc->max || adc->value == adc->min)
 			input_abs_set_fuzz(poll_dev->input, adc->report_type, 0);
 		input_report_abs(poll_dev->input,
 			adc->report_type,
 			adc->invert ? adc->value * (-1) : adc->value);
-		if (!adc->value)
-			input_abs_set_fuzz(poll_dev->input, adc->report_type, fuzz);
+		input_abs_set_fuzz(poll_dev->input, adc->report_type, fuzz);
 	}
 	input_sync(poll_dev->input);
 }
