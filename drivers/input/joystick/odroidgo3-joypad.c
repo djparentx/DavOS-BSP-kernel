@@ -491,6 +491,7 @@ static DEVICE_ATTR(adc_cal, S_IWUSR | S_IRUGO,
  * adc_center   [rw] "<axis> <center>"       kept on open, 0 = auto on next open
  * adc_tuning   [rw] "<axis> <p> <n>"        gain in percent
  * adc_deadzone [rw] "<value>"               shared by all axes
+ * adc_invert   [rw] "<axis> <0|1>"         starts as set by invert-abs*
  */
 /*----------------------------------------------------------------------------*/
 #define	ADC_TUNING_MIN		10
@@ -657,6 +658,46 @@ static ssize_t adc_deadzone_store(struct device *dev,
 	return count;
 }
 static DEVICE_ATTR_RW(adc_deadzone);
+
+static ssize_t adc_invert_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	ssize_t pos = 0;
+	int nbtn;
+
+	for (nbtn = 0; nbtn < joypad->amux_count; nbtn++) {
+		struct bt_adc *adc = &joypad->adcs[nbtn];
+
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos, "%s %d\n",
+				 joypad_axis_name(adc->report_type), adc->invert);
+	}
+	return pos;
+}
+
+static ssize_t adc_invert_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	struct bt_adc *adc;
+	char name[4];
+	int invert;
+
+	if (sscanf(buf, "%3s %d", name, &invert) != 2)
+		return -EINVAL;
+
+	adc = joypad_find_axis(joypad, name);
+	if (!adc || invert < 0 || invert > 1)
+		return -EINVAL;
+
+	mutex_lock(&joypad->lock);
+	adc->invert = invert;
+	mutex_unlock(&joypad->lock);
+
+	return count;
+}
+static DEVICE_ATTR_RW(adc_invert);
 
 /*----------------------------------------------------------------------------*/
 /*
@@ -852,6 +893,7 @@ static struct attribute *joypad_attrs[] = {
 	&dev_attr_adc_center.attr,
 	&dev_attr_adc_tuning.attr,
 	&dev_attr_adc_deadzone.attr,
+	&dev_attr_adc_invert.attr,
 	&dev_attr_amux_debug.attr,
 	&dev_attr_rumble_period.attr,
 	&dev_attr_rumble_boost_strong.attr,
