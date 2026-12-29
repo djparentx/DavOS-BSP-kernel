@@ -80,6 +80,8 @@ struct bt_adc {
 	bool cal_saved;
 	/* last raw value (mV * scale), before centering */
 	int raw;
+	/* distance from the center, before deadzone and tuning */
+	int offset;
 	/*  adc scale value */
 	int scale;
 	/* invert report */
@@ -888,10 +890,22 @@ static void joypad_gpio_check(struct input_polled_dev *poll_dev)
 }
 
 /*----------------------------------------------------------------------------*/
+/* Round deadzone per stick : channels 0,1 and 2,3 are the two axes of a stick */
+static bool joypad_in_deadzone(struct joypad *joypad, int nbtn)
+{
+	int a = joypad->adcs[nbtn].offset;
+	int b = (nbtn ^ 1) < joypad->amux_count ?
+		joypad->adcs[nbtn ^ 1].offset : 0;
+
+	return a * a + b * b <
+		joypad->bt_adc_deadzone * joypad->bt_adc_deadzone;
+}
+
+/*----------------------------------------------------------------------------*/
 static void joypad_adc_check(struct input_polled_dev *poll_dev)
 {
 	struct joypad *joypad = poll_dev->private;
-	int nbtn;
+	int nbtn, fuzz;
 
 	for (nbtn = 0; nbtn < joypad->amux_count; nbtn++) {
 		struct bt_adc *adc = &joypad->adcs[nbtn];
@@ -903,13 +917,13 @@ static void joypad_adc_check(struct input_polled_dev *poll_dev)
 			continue;
 		}
 		adc->raw = adc->value;
-		adc->value = adc->value - adc->cal;
+		adc->offset = adc->value - adc->cal;
+	}
 
-		/* Joystick Deadzone check */
-		if (joypad->bt_adc_deadzone) {
-			if (abs(adc->value) < joypad->bt_adc_deadzone)
-				adc->value = 0;
-		}
+	for (nbtn = 0; nbtn < joypad->amux_count; nbtn++) {
+		struct bt_adc *adc = &joypad->adcs[nbtn];
+
+		adc->value = joypad_in_deadzone(joypad, nbtn) ? 0 : adc->offset;
 
 		/* adc data tuning */
 		if (adc->tuning_n && adc->value < 0)
@@ -920,9 +934,15 @@ static void joypad_adc_check(struct input_polled_dev *poll_dev)
 		adc->value = adc->value > adc->max ? adc->max : adc->value;
 		adc->value = adc->value < adc->min ? adc->min : adc->value;
 
+		/* fuzz would leave a released stick slightly off zero */
+		fuzz = input_abs_get_fuzz(poll_dev->input, adc->report_type);
+		if (!adc->value)
+			input_abs_set_fuzz(poll_dev->input, adc->report_type, 0);
 		input_report_abs(poll_dev->input,
 			adc->report_type,
 			adc->invert ? adc->value * (-1) : adc->value);
+		if (!adc->value)
+			input_abs_set_fuzz(poll_dev->input, adc->report_type, fuzz);
 	}
 	input_sync(poll_dev->input);
 }
