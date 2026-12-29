@@ -76,6 +76,10 @@ struct bt_adc {
 	int max, min;
 	/* calibrated adc value */
 	int cal;
+	/* center set from userspace, keep it on open */
+	bool cal_saved;
+	/* last raw value (mV * scale), before centering */
+	int raw;
 	/*  adc scale value */
 	int scale;
 	/* invert report */
@@ -478,6 +482,182 @@ static DEVICE_ATTR(adc_cal, S_IWUSR | S_IRUGO,
 
 /*----------------------------------------------------------------------------*/
 /*
+ * Live calibration, one axis per line/write. Axis names : x, y, rx, ry
+ * All values are before inversion (invert-abs*).
+ *
+ * adc_raw      [r]  "<axis> <raw>"          raw ADC * scale, before centering
+ * adc_center   [rw] "<axis> <center>"       kept on open, 0 = auto on next open
+ * adc_tuning   [rw] "<axis> <p> <n>"        gain in percent
+ * adc_deadzone [rw] "<value>"               shared by all axes
+ */
+/*----------------------------------------------------------------------------*/
+#define	ADC_TUNING_MIN		10
+#define	ADC_TUNING_MAX		1000
+
+static const char *joypad_axis_name(int report_type)
+{
+	switch (report_type) {
+	case ABS_X:
+		return "x";
+	case ABS_Y:
+		return "y";
+	case ABS_RX:
+		return "rx";
+	case ABS_RY:
+		return "ry";
+	default:
+		return "?";
+	}
+}
+
+static struct bt_adc *joypad_find_axis(struct joypad *joypad, const char *name)
+{
+	int nbtn;
+
+	for (nbtn = 0; nbtn < joypad->amux_count; nbtn++) {
+		struct bt_adc *adc = &joypad->adcs[nbtn];
+
+		if (!strcmp(name, joypad_axis_name(adc->report_type)))
+			return adc;
+	}
+	return NULL;
+}
+
+static ssize_t adc_raw_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	ssize_t pos = 0;
+	int nbtn;
+
+	for (nbtn = 0; nbtn < joypad->amux_count; nbtn++) {
+		struct bt_adc *adc = &joypad->adcs[nbtn];
+
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos, "%s %d\n",
+				 joypad_axis_name(adc->report_type), adc->raw);
+	}
+	return pos;
+}
+static DEVICE_ATTR_RO(adc_raw);
+
+static ssize_t adc_center_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	ssize_t pos = 0;
+	int nbtn;
+
+	for (nbtn = 0; nbtn < joypad->amux_count; nbtn++) {
+		struct bt_adc *adc = &joypad->adcs[nbtn];
+
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos, "%s %d %s\n",
+				 joypad_axis_name(adc->report_type), adc->cal,
+				 adc->cal_saved ? "saved" : "auto");
+	}
+	return pos;
+}
+
+static ssize_t adc_center_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	struct bt_adc *adc;
+	char name[4];
+	int center;
+
+	if (sscanf(buf, "%3s %d", name, &center) != 2)
+		return -EINVAL;
+
+	adc = joypad_find_axis(joypad, name);
+	if (!adc || center < 0 || center > ADC_MAX_VOLTAGE * adc->scale)
+		return -EINVAL;
+
+	mutex_lock(&joypad->lock);
+	if (center)
+		adc->cal = center;
+	adc->cal_saved = center != 0;
+	mutex_unlock(&joypad->lock);
+
+	return count;
+}
+static DEVICE_ATTR_RW(adc_center);
+
+static ssize_t adc_tuning_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	ssize_t pos = 0;
+	int nbtn;
+
+	for (nbtn = 0; nbtn < joypad->amux_count; nbtn++) {
+		struct bt_adc *adc = &joypad->adcs[nbtn];
+
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos, "%s %d %d\n",
+				 joypad_axis_name(adc->report_type),
+				 adc->tuning_p, adc->tuning_n);
+	}
+	return pos;
+}
+
+static ssize_t adc_tuning_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	struct bt_adc *adc;
+	char name[4];
+	int p, n;
+
+	if (sscanf(buf, "%3s %d %d", name, &p, &n) != 3)
+		return -EINVAL;
+
+	adc = joypad_find_axis(joypad, name);
+	if (!adc || p < ADC_TUNING_MIN || p > ADC_TUNING_MAX ||
+	    n < ADC_TUNING_MIN || n > ADC_TUNING_MAX)
+		return -EINVAL;
+
+	mutex_lock(&joypad->lock);
+	adc->tuning_p = p;
+	adc->tuning_n = n;
+	mutex_unlock(&joypad->lock);
+
+	return count;
+}
+static DEVICE_ATTR_RW(adc_tuning);
+
+static ssize_t adc_deadzone_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+
+	return sprintf(buf, "%d\n", joypad->bt_adc_deadzone);
+}
+
+static ssize_t adc_deadzone_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	int deadzone, error;
+
+	error = kstrtoint(buf, 10, &deadzone);
+	if (error)
+		return error;
+	if (deadzone < 0 ||
+	    deadzone >= (ADC_MAX_VOLTAGE / 2) * joypad->bt_adc_scale)
+		return -EINVAL;
+
+	mutex_lock(&joypad->lock);
+	joypad->bt_adc_deadzone = deadzone;
+	mutex_unlock(&joypad->lock);
+
+	return count;
+}
+static DEVICE_ATTR_RW(adc_deadzone);
+
+/*----------------------------------------------------------------------------*/
+/*
  * ATTRIBUTES:
  *
  * /sys/devices/platform/odroidgo2_joypad/amux_debug [rw]
@@ -666,6 +846,10 @@ static struct attribute *joypad_attrs[] = {
 	&dev_attr_adc_flat.attr,
 	&dev_attr_enable.attr,
 	&dev_attr_adc_cal.attr,
+	&dev_attr_adc_raw.attr,
+	&dev_attr_adc_center.attr,
+	&dev_attr_adc_tuning.attr,
+	&dev_attr_adc_deadzone.attr,
 	&dev_attr_amux_debug.attr,
 	&dev_attr_rumble_period.attr,
 	&dev_attr_rumble_boost_strong.attr,
@@ -718,6 +902,7 @@ static void joypad_adc_check(struct input_polled_dev *poll_dev)
 				__func__, nbtn);
 			continue;
 		}
+		adc->raw = adc->value;
 		adc->value = adc->value - adc->cal;
 
 		/* Joystick Deadzone check */
@@ -777,7 +962,8 @@ static void joypad_open(struct input_polled_dev *poll_dev)
 				__func__, nbtn);
 			continue;
 		}
-		adc->cal = adc->value;
+		if (!adc->cal_saved)
+			adc->cal = adc->value;
 		dev_info(joypad->dev, "%s : adc[%d] adc->cal = %d\n",
 			__func__, nbtn, adc->cal);
 	}
