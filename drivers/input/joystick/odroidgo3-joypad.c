@@ -110,6 +110,8 @@ struct bt_gpio {
 	int report_type;
 	/* report linux code */
 	int linux_code;
+	/* code actually reported (button_remap), defaults to linux_code */
+	int out_code;
 	/* prev button value */
 	bool old_value;
 	/* button press level */
@@ -699,6 +701,114 @@ static ssize_t adc_invert_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(adc_invert);
 
+/*
+ * button_remap: "physical_code output_code" per line, 17 lines forming a
+ * permutation of the dtb codes. "reset" restores the dtb codes.
+ */
+static ssize_t button_remap_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	ssize_t pos = 0;
+	int nbtn;
+
+	mutex_lock(&joypad->lock);
+	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++) {
+		struct bt_gpio *gpio = &joypad->gpios[nbtn];
+
+		pos += scnprintf(buf + pos, PAGE_SIZE - pos, "0x%x 0x%x\n",
+				 gpio->linux_code, gpio->out_code);
+	}
+	mutex_unlock(&joypad->lock);
+	return pos;
+}
+
+static ssize_t button_remap_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct joypad *joypad = dev_get_drvdata(dev);
+	int n = joypad->bt_gpio_count;
+	char *copy, *rest, *line;
+	int *out;
+	bool *set;
+	int i, j, src, dst, ret = -EINVAL;
+
+	copy = kstrndup(buf, count, GFP_KERNEL);
+	out = kcalloc(n, sizeof(*out), GFP_KERNEL);
+	set = kcalloc(n, sizeof(*set), GFP_KERNEL);
+	if (!copy || !out || !set) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+
+	rest = copy;
+	while ((line = strsep(&rest, "\n")) != NULL) {
+		line = strim(line);
+		if (!*line)
+			continue;
+		if (!strcmp(line, "reset")) {
+			for (i = 0; i < n; i++) {
+				out[i] = joypad->gpios[i].linux_code;
+				set[i] = true;
+			}
+			break;
+		}
+		if (sscanf(line, "%i %i", &src, &dst) != 2)
+			goto out_free;
+		for (i = 0; i < n; i++)
+			if (joypad->gpios[i].linux_code == src)
+				break;
+		if (i == n || set[i])
+			goto out_free;
+		out[i] = dst;
+		set[i] = true;
+	}
+
+	/* every button set, every output a dtb code, none used twice */
+	for (i = 0; i < n; i++) {
+		if (!set[i])
+			goto out_free;
+		for (j = 0; j < n; j++)
+			if (joypad->gpios[j].linux_code == out[i])
+				break;
+		if (j == n)
+			goto out_free;
+		for (j = i + 1; j < n; j++)
+			if (out[j] == out[i])
+				goto out_free;
+	}
+
+	mutex_lock(&joypad->lock);
+	if (!joypad->input) {
+		/* sysfs exists before the input device is set up */
+		mutex_unlock(&joypad->lock);
+		ret = -ENODEV;
+		goto out_free;
+	}
+	for (i = 0; i < n; i++) {
+		struct bt_gpio *gpio = &joypad->gpios[i];
+
+		/* release a held button under its old code */
+		if (gpio->old_value == gpio->active_level)
+			input_event(joypad->input, gpio->report_type,
+				    gpio->out_code, 0);
+		gpio->out_code = out[i];
+		/* a still held button is reported again with the new code */
+		gpio->old_value = gpio->active_level ? 0 : 1;
+	}
+	input_sync(joypad->input);
+	mutex_unlock(&joypad->lock);
+	ret = count;
+
+out_free:
+	kfree(copy);
+	kfree(out);
+	kfree(set);
+	return ret;
+}
+static DEVICE_ATTR_RW(button_remap);
+
 /*----------------------------------------------------------------------------*/
 /*
  * ATTRIBUTES:
@@ -894,6 +1004,7 @@ static struct attribute *joypad_attrs[] = {
 	&dev_attr_adc_tuning.attr,
 	&dev_attr_adc_deadzone.attr,
 	&dev_attr_adc_invert.attr,
+	&dev_attr_button_remap.attr,
 	&dev_attr_amux_debug.attr,
 	&dev_attr_rumble_period.attr,
 	&dev_attr_rumble_boost_strong.attr,
@@ -912,6 +1023,7 @@ static void joypad_gpio_check(struct input_polled_dev *poll_dev)
 	struct joypad *joypad = poll_dev->private;
 	int nbtn, value;
 
+	mutex_lock(&joypad->lock);
 	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++) {
 		struct bt_gpio *gpio = &joypad->gpios[nbtn];
 
@@ -923,11 +1035,12 @@ static void joypad_gpio_check(struct input_polled_dev *poll_dev)
 		if (value != gpio->old_value) {
 			input_event(poll_dev->input,
 				gpio->report_type,
-				gpio->linux_code,
+				gpio->out_code,
 				(value == gpio->active_level) ? 1 : 0);
 			gpio->old_value = value;
 		}
 	}
+	mutex_unlock(&joypad->lock);
 	input_sync(poll_dev->input);
 }
 
@@ -1309,6 +1422,7 @@ static int joypad_gpio_setup(struct device *dev, struct joypad *joypad)
 				gpio->num);
 			return -EINVAL;
 		}
+		gpio->out_code = gpio->linux_code;
 		if (of_property_read_u32(pp, "linux,input-type",
 				&gpio->report_type))
 			gpio->report_type = EV_KEY;
